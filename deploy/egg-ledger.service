@@ -1,0 +1,13 @@
+[Unit]
+Description=Egg trading ledger
+
+[Service]
+WorkingDirectory=%h/egg-ledger
+EnvironmentFile=-%h/egg-ledger/public.env
+ExecStart=/usr/bin/python3 %h/egg-ledger/app.py --port 18765
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f5f7">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#161619">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <title>鸡蛋进销台账</title>
+  <script defer src="/forms.js"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body class="signed-out">
+  <template id="login-template">
+    <form class="panel auth-form" id="login-form">
+      <h1>登录台账</h1>
+      <label class="field"><span>用户名</span><input name="username" autocomplete="username" required></label>
+      <label class="field"><span>密码</span><input name="password" type="password" autocomplete="current-password" required></label>
+      <p class="error" role="alert"></p><button type="submit">登录</button>
+    </form>
+  </template>
+  <a class="skip" href="#main">跳到主要内容</a>
+  <div class="layout">
+    <aside>
+      <div class="brand-row">
+        <div class="brand"><span class="app-icon" aria-hidden="true"></span><span>鸡蛋进销台账</span></div>
+        <button type="button" id="nav-toggle" aria-controls="nav" aria-expanded="false">导航</button>
+      </div>
+      <nav id="nav" aria-label="台账导航"></nav>
+      <div class="local"><i aria-hidden="true"></i> 本机台账</div>
+    </aside>
+    <div class="workspace">
+      <header><span class="workspace-name"><i class="symbol" data-icon="workspace" aria-hidden="true"></i>供货商工作台</span><span class="toolbar-date"><i class="symbol" data-icon="calendar" aria-hidden="true"></i><time id="today"></time></span></header>
+      <div class="account-tools" role="group" aria-label="账号与备份">
+        <button type="button" class="secondary" id="change-password">修改密码</button>
+        <button type="button" class="secondary" id="download-backup">下载安全备份</button>
+        <button type="button" class="secondary" id="logout">退出登录</button>
+      </div>
+      <main id="main" tabindex="-1" aria-live="polite"><h1>正在读取台账</h1></main>
+    </div>
+  </div>
+  <dialog id="editor" aria-label="编辑基础资料"><div id="editor-content"></div><button class="dialog-x" type="button" aria-label="关闭编辑窗口">×</button></dialog>
+  <dialog id="confirm" aria-label="核对入账"><div id="confirm-content"></div><button class="dialog-x" type="button" aria-label="关闭确认窗口">×</button></dialog>
+  <dialog id="details" aria-label="单据详情"><div id="detail-content"></div><button class="dialog-x" type="button" aria-label="关闭单据详情">×</button></dialog>
+  <dialog id="password-dialog" aria-labelledby="password-heading">
+    <form id="password-form" class="auth-form">
+      <h2 id="password-heading">修改密码</h2>
+      <label class="field"><span>当前密码</span><input name="current_password" type="password" autocomplete="current-password" required></label>
+      <label class="field"><span>新密码（至少 8 个字符）</span><input name="new_password" type="password" autocomplete="new-password" minlength="8" required></label>
+      <p class="error" role="alert"></p><button type="submit">保存新密码</button>
+    </form>
+    <button class="dialog-x" type="button" aria-label="关闭修改密码窗口">×</button>
+  </dialog>
+  <div id="notice" role="status"></div>
+</body>
+</html>
