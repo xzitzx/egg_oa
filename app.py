@@ -23,7 +23,8 @@ from reports import overview, statement
 ROOT = Path(__file__).resolve().parent
 STATIC = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'),
           '/style.css': ('style.css', 'text/css'), '/forms.js': ('forms.js', 'text/javascript')}
-ACTIONS = {'store', 'pack', 'opening', 'rule', 'purchase', 'delivery', 'payment', 'return', 'refund'}
+ACTIONS = {'store', 'store_delete', 'store_archive', 'pack', 'pack_delete', 'opening', 'rule',
+           'purchase', 'delivery', 'payment', 'return', 'refund'}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -123,6 +124,7 @@ class Handler(BaseHTTPRequestHandler):
             state = ledger.snapshot(self.server.db_path)
             state['today'] = date.today().isoformat()
             state['supports_refunds'] = True
+            state['supports_delivery_prices'] = True
             if url.path == '/api/state':
                 return self.json_response(200, state)
             params = parse_qs(url.query)

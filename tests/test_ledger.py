@@ -109,6 +109,78 @@ class LedgerTest(unittest.TestCase):
                 self.write("delivery", lines=[dict(lines[0], **changed)], **args)
         self.assertEqual([], self.state()["docs"])
 
+    def test_trade_price_is_per_line_and_original_return_survives_pack_deletion(self):
+        self.opening(180, "72")
+        pack = self.pack(30, "15.50")
+        args = dict(date=self.today, store_id=self.store)
+        def line(count, **fields):
+            return dict(pack_id=pack, count=count, expected_size=30, **fields)
+        delivery = self.write("delivery", lines=[line(2, price="14.00", expected_price=1200),
+                                                  line(1, price="15.00"), line(1, price=0)], **args)["id"]
+        self.write("delivery", lines=[line(1), line(1, price=None, expected_price=1550)], **args)
+        state = self.state()
+        self.assertEqual(state["packs"][0]["price"], 1550)
+        first, second = state["docs"]
+        self.assertEqual([d["amount"] for d in (first, second)], [4300, 3100])
+        self.assertEqual([l["price"] for l in first["detail"]["lines"]], [1400, 1500, 0])
+        self.assertEqual([l["price"] for l in second["detail"]["lines"]], [1550, 1550])
+        self.write("pack_delete", id=pack)
+        self.write("return", delivery_id=delivery, line_index=1, qty=10, refund="original", quoted_refund=500, **args)
+        self.write("return", delivery_id=delivery, line_index=2, qty=30, refund="original", **args)
+        self.assertEqual([d["amount"] for d in self.state()["docs"][-2:]], [500, 0])
+
+    def test_invalid_line_prices_totals_and_stale_previews_are_atomic(self):
+        self.opening(30, "5")
+        pack = self.pack(1, "2.00")
+        args = dict(store_id=self.store, date=self.today)
+        line = dict(pack_id=pack, count=1)
+        before = self.state()
+        cases = [({"price": v}, "成交包价") for v in ("-0.01", "", "两元", "1.001", True, 1.25, "90071992547409.92")]
+        cases += [({"price": "90071992547409.91"}, "送货总额"),
+                  ({"expected_size": 2, "price": "1"}, "规格"),
+                  ({"expected_size": False, "price": "1"}, "规格"),
+                  ({"expected_price": 199}, "售价"), ({"expected_price": 199, "price": None}, "售价")]
+        for fields, reason in cases:
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, reason):
+                self.write("delivery", lines=[line, dict(line, **fields)], **args)
+        self.assertEqual(self.state(), before)
+        self.write("delivery", lines=[dict(line, price="90071992547409.91")], **args)
+        self.assertEqual(self.state()["docs"][0]["amount"], 9007199254740991)
+
+    def test_archived_store_accepts_only_zero_opening_balance(self):
+        other = self.write("store", name="乙店", rule={"type": "month", "days": [31]})["id"]
+        self.write("store_archive", id=self.store, archived=True)
+        def balances(store_id, amount):
+            return [{"store_id": other, "amount": "1.23"}, {"store_id": store_id, "amount": amount}]
+        with self.assertRaisesRegex(ValueError, "重新启用"):
+            self.opening(0, "0", balances=balances(self.store, ".01"), token="期初")
+        with self.assertRaisesRegex(ValueError, "超市不存在"):
+            self.opening(0, "0", balances=balances(999, "0"), token="期初")
+        self.assertIsNone(self.state()["opening"])
+        self.opening(0, "0", balances=balances(self.store, "0.00"), token="期初")
+        self.assertEqual(self.state()["opening"]["balances"], {str(self.store): 0, str(other): 123})
+
+    def test_archive_blocks_all_new_documents_but_allows_replay_and_reactivation(self):
+        self.opening(90, "36")
+        pack = self.pack(30, "15.50")
+        first = self.deliver(pack, token="已送达")
+        old = self.legacy_disposal()
+        self.write("store_archive", id=self.store, archived=True)
+        before = self.state()
+        self.assertEqual(self.deliver(pack, token="已送达"), first)
+        args = dict(store_id=self.store, date=self.today)
+        actions = [("delivery", dict(lines=[dict(pack_id=pack, count=1)])), ("payment", dict(amount="1.25")),
+                   ("return", dict(qty=10, delivery_id=first["id"], line_index=0, refund="original")),
+                   ("return", dict(qty=1, source="旧单", refund="0")), ("refund", dict(return_id=old, refund="1"))]
+        for i, (action, fields) in enumerate(actions):
+            with self.subTest(action=action, fields=fields), self.assertRaisesRegex(ValueError, "该超市已停用，如需补录单据请先重新启用"):
+                self.write(action, **args, **fields, token=f"单据{i}")
+        self.assertEqual(self.state(), before)
+        self.write("store_archive", id=self.store, archived=False)
+        for i, (action, fields) in enumerate(actions):
+            self.write(action, **args, **fields, token=f"单据{i}")
+        self.assertEqual([d["kind"] for d in self.state()["docs"][2:]], [action for action, _ in actions])
+
     def test_return_validates_line_store_remaining_and_dates(self):
         self.opening(20, "10")
         pack = self.pack(20, "18")
@@ -154,13 +226,15 @@ class LedgerTest(unittest.TestCase):
         self.write("return", delivery_id=delivery, line_index=0, refund="0.95", **args)
         self.assertEqual(self.state()["docs"][-1]["amount"], 95)
 
-    def test_supplement_legacy_disposal_once_without_recounting_eggs(self):
-        self.opening(20, "10")
+    def legacy_disposal(self):
         with sqlite3.connect(self.path) as db:
-            old = db.execute("""INSERT INTO docs(kind,date,posted_at,store_id,qty,value,amount,freight,detail)
+            return db.execute("""INSERT INTO docs(kind,date,posted_at,store_id,qty,value,amount,freight,detail)
                 VALUES ('return',?,?,?,3,0,0,0,'{"source":"旧单","delivery_id":null,"line_index":null}')""",
                 (self.first, self.first, self.store)).lastrowid
-        args = dict(date=self.today, store_id=self.store, return_id=old, refund="1.25")
+
+    def test_supplement_legacy_disposal_once_without_recounting_eggs(self):
+        self.opening(20, "10")
+        args = dict(date=self.today, store_id=self.store, return_id=self.legacy_disposal(), refund="1.25")
         saved = self.write("refund", token="历史实退", **args)
         self.assertEqual(saved, self.write("refund", token="历史实退", **args))
         with self.assertRaisesRegex(ValueError, "已登记"):
@@ -218,6 +292,141 @@ class LedgerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.deliver(pack, count=2, token="同一单")
         self.assertEqual(1, len(self.state()["docs"]))
+
+    def test_rename_changes_only_name_even_when_archived(self):
+        self.opening(30, "12")
+        delivery = self.deliver(self.pack(30, "143"))["id"]
+        self.write("rule", store_id=self.store, rule={"type": "month", "days": [15]})
+        self.write("store_archive", id=self.store, archived=True)
+        before = self.state()
+        payload = dict(id=self.store, name=" 苏果旗舰店 ", rule={}, archived=False, token="改名")
+        self.assertEqual(self.write("store", **payload), {"id": self.store})
+        state = self.state()
+        self.assertEqual(state["stores"], [dict(before["stores"][0], name="苏果旗舰店")])
+        self.assertIs(state["stores"][0]["archived"], True)
+        self.assertIs(state["stores"][0]["can_delete"], False)
+        self.assertEqual(state["docs"], before["docs"])
+        row, = overview(state, self.first, self.today)["rows"]
+        self.assertEqual((row["name"], row["balance"]), ("苏果旗舰店", 14300))
+        self.assertEqual(statement(state, self.store, self.today)["docs"], [delivery])
+        self.write("store", id=self.store, name="最新名称")
+        self.assertEqual(self.write("store", **payload), {"id": self.store})
+        with self.assertRaises(ledger.SubmissionConflict):
+            self.write("store", **dict(payload, name="另一次修改"))
+        self.assertEqual(self.state()["stores"][0]["name"], "最新名称")
+
+    def test_null_store_id_keeps_create_semantics(self):
+        created = self.write("store", id=None, name="乙店", rule={"type": "month", "days": [15]})
+        self.assertNotEqual(created["id"], self.store)
+        self.assertEqual(self.state()["stores"][-1]["name"], "乙店")
+
+    def test_catalog_ids_names_and_archive_flag_are_validated(self):
+        before = self.state()
+        for store_id in (None, True, 0, -1, 999):
+            for action, fields in (("store", {"name": "乙店"}),
+                                   ("store_archive", {"archived": True}), ("store_delete", {}), ("pack_delete", {})):
+                with self.subTest(action=action, id=store_id), self.assertRaises(ValueError):
+                    self.write(action, id=store_id, **fields)
+        for name in (None, "", "  "):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "超市名称"):
+                self.write("store", id=self.store, name=name)
+        for fields in ({}, {"archived": None}, {"archived": 0}, {"archived": 1}, {"archived": "false"}):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.write("store_archive", id=self.store, **fields)
+        self.assertEqual(self.state(), before)
+
+    def test_delete_store_rechecks_history_and_cleans_only_its_zero_balance(self):
+        store, = self.state()["stores"]
+        self.assertIs(store.get("can_delete"), True)
+        self.assertIs(store.get("archived"), False)
+        def create(name):
+            return self.write("store", name=name, rule={"type": "month", "days": [31]})["id"]
+        empty = create("未开账店")
+        self.write("store_delete", id=empty)
+        empty, unused, owing, used = (create(name) for name in ("零元店", "无期初店", "欠款店", "已记账店"))
+        self.opening(0, "0", balances=[{"store_id": i, "amount": val} for i, val in
+                                      ((empty, "0"), (self.store, "0"), (owing, ".01"))])
+        self.write("return", date=self.today, store_id=used, qty=1, source="旧单", refund="0")
+        state = self.state()
+        self.assertEqual({s["id"] for s in state["stores"] if s["can_delete"]}, {empty, unused, self.store})
+        for store_id in (owing, used):
+            with self.subTest(id=store_id), self.assertRaisesRegex(ValueError, "该超市已有业务记录或期初欠款，不能删除，可改为停用"):
+                self.write("store_delete", id=store_id)
+        self.assertEqual(self.state(), state)
+        for store_id in (empty, unused):
+            args = dict(id=store_id, token=f"删除{store_id}")
+            self.assertEqual(self.write("store_delete", **args), {"id": store_id})
+            self.assertEqual(self.write("store_delete", **args), {"id": store_id})
+        after = self.state()
+        self.assertEqual(after["opening"], dict(state["opening"], balances={str(self.store): 0, str(owing): 1}))
+        self.assertEqual(after["stores"], [s for s in state["stores"] if s["id"] not in (empty, unused)])
+        self.assertEqual(after["docs"], state["docs"])
+
+    def test_delete_pack_leaves_history_reports_and_original_returns_intact(self):
+        self.opening(30, "12")
+        pack = self.pack(30, "15.50")
+        delivery = self.deliver(pack)["id"]
+        before = self.state()
+        args = dict(id=pack, token="删除包装")
+        self.assertEqual(self.write("pack_delete", **args), {"id": pack})
+        self.assertEqual(self.write("pack_delete", **args), {"id": pack})
+        after = self.state()
+        self.assertEqual(after, dict(before, packs=[]))
+        self.assertEqual(overview(after, self.first, self.today), overview(before, self.first, self.today))
+        with self.assertRaisesRegex(ValueError, "包装不存在"):
+            self.write("pack_delete", id=pack)
+        with self.assertRaisesRegex(ValueError, "包装不存在"):
+            self.deliver(pack)
+        self.write("return", store_id=self.store, date=self.today, qty=10, delivery_id=delivery,
+                   line_index=0, refund="original")
+        self.assertEqual(self.state()["docs"][-1]["amount"], 517)
+
+    def test_deleted_store_ids_cannot_route_stale_payments_to_new_stores(self):
+        rule = {"type": "month", "days": [31]}
+        retired = self.write("store", name="旧店", rule=rule)["id"]
+        self.write("store_delete", id=retired)
+        self.write("store_delete", id=self.store)
+        ledger.initialize(self.path)
+        replacement = self.write("store", name="新店", rule=rule)["id"]
+        self.assertEqual(replacement, retired + 1)
+        self.opening(0, "0")
+        for old_id in (self.store, retired):
+            with self.assertRaisesRegex(ValueError, "超市不存在"):
+                self.write("payment", date=self.today, store_id=old_id, amount="1")
+        self.assertEqual(self.state()["docs"], [])
+
+    def test_deleted_pack_ids_cannot_route_stale_deliveries_to_new_packs(self):
+        pack = self.pack(30, "15.50")
+        self.write("pack_delete", id=pack)
+        self.assertEqual(self.pack(30, "15.50"), pack + 1)
+        self.opening(30, "12")
+        with self.assertRaisesRegex(ValueError, "包装不存在"):
+            self.deliver(pack)
+        self.assertEqual(self.state()["docs"], [])
+
+    def test_delete_store_racing_first_payment_preserves_referential_integrity(self):
+        self.opening(0, "0")
+        start = threading.Barrier(2)
+        def attempt(action, **fields):
+            start.wait(timeout=5)
+            try:
+                self.write(action, **fields)
+                return None
+            except ValueError as error:
+                return str(error)
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            deletion = pool.submit(attempt, "store_delete", id=self.store)
+            payment = pool.submit(attempt, "payment", store_id=self.store, date=self.today, amount="1")
+            deleted_error, paid_error = deletion.result(), payment.result()
+        state = self.state()
+        if deleted_error is None:
+            self.assertIn("超市不存在", paid_error)
+            self.assertEqual((state["stores"], state["docs"]), ([], []))
+        else:
+            self.assertIn("停用", deleted_error)
+            self.assertIsNone(paid_error)
+            self.assertIs(state["stores"][0]["can_delete"], False)
+            self.assertEqual([d["store_id"] for d in state["docs"]], [self.store])
 
     def test_rule_takes_effect_after_current_period_and_preserves_history(self):
         self.opening(0, "0")

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import uuid
 from contextlib import closing, contextmanager
 from datetime import date
 from pathlib import Path
@@ -61,6 +62,12 @@ class WebEntry(unittest.TestCase):
         self.assertEqual('Secure' in value, 'Origin' in headers)
         return value.split(';')[0]
 
+    def post(self, cookie, action, *, status=200, **fields):
+        fields.setdefault('token', uuid.uuid4().hex)
+        actual, _, body = self.request('/api/' + action, fields, cookie)
+        self.assertEqual(actual, status, body)
+        return body
+
     def cli(self, *args, password=None):
         env = os.environ.copy()
         env.pop('EGG_ADMIN_PASSWORD', None)
@@ -83,6 +90,70 @@ class WebEntry(unittest.TestCase):
             status, _, data = self.request('/api/login', self.creds)
             self.assertEqual(status, 401)
             self.assertIn('init-user', data['error'])
+
+    def test_catalog_posts_require_session_and_same_origin_and_replay_once(self):
+        auth.init_user(self.path, **self.creds)
+        with self.running():
+            cookie = self.login()
+            store = self.post(cookie, 'store', name='甲店', rule={'type': 'month', 'days': [31]})['id']
+            pack = self.post(cookie, 'pack', name='礼盒', size=10, price='18')['id']
+            for action, fields in (('store', dict(id=store, name='乙店')), ('pack_delete', dict(id=pack)),
+                                   ('store_archive', dict(id=store, archived=True)), ('store_delete', dict(id=store))):
+                with self.subTest(action=action):
+                    self.post(None, action, status=401, **fields)
+                    self.assertEqual(self.request('/api/' + action, dict(fields, token='跨站'), cookie,
+                                                  Origin='https://other.example.test')[0], 403)
+            self.post(cookie, 'store', id=store, name='乙店')
+            self.post(cookie, 'store_archive', id=store, archived=1, status=400)
+            args = dict(id=store, archived=True, token='停用')
+            self.assertEqual(self.post(cookie, 'store_archive', **args), {'id': store})
+            self.post(cookie, 'store_archive', id=store, archived=False)
+            self.assertEqual(self.post(cookie, 'store_archive', **args), {'id': store})
+            conflict = self.post(cookie, 'store_archive', **dict(args, archived=False), status=409)
+            self.assertEqual(conflict['previous'], {'id': store})
+            item, = self.request('/api/state', cookie=cookie)[2]['stores']
+            self.assertEqual(item['name'], '乙店')
+            self.assertIs(item['archived'], False)
+            self.assertIs(item['can_delete'], True)
+            self.assertEqual(self.post(cookie, 'store_delete', id=store), {'id': store})
+            self.assertEqual(self.post(cookie, 'pack_delete', id=pack), {'id': pack})
+            state = self.request('/api/state', cookie=cookie)[2]
+            self.assertEqual((state['stores'], state['packs']), ([], []))
+
+    def test_trade_price_return_and_archived_business_posting_over_http(self):
+        auth.init_user(self.path, **self.creds)
+        with self.running():
+            cookie = self.login()
+            store = self.post(cookie, 'store', name='甲店', rule={'type': 'month', 'days': [31]})['id']
+            pack = self.post(cookie, 'pack', name='鲜草', size=30, price='15.50')['id']
+            day = date.today().isoformat()
+            balance = dict(store_id=store, amount='128')
+            opening = dict(date=day, qty=60, mode='total', cost='24', balances=[balance])
+            self.post(cookie, 'store_archive', id=store, archived=True)
+            self.assertIn('重新启用', self.post(cookie, 'opening', **opening, status=400)['error'])
+            self.post(cookie, 'store_archive', id=store, archived=False)
+            self.post(cookie, 'opening', **opening)
+            args = dict(store_id=store, date=day)
+            lines = [dict(pack_id=pack, count=1, expected_size=30, price='15.00')]
+            self.post(cookie, 'delivery', **args, lines=[dict(lines[0], price='0.001')], status=400)
+            delivery = self.post(cookie, 'delivery', **args, lines=lines)['id']
+            returned = dict(qty=10, delivery_id=delivery, line_index=0, refund='original')
+            self.post(cookie, 'store_archive', id=store, archived=True)
+            self.assertIn('停用', self.post(cookie, 'store_delete', id=store, status=400)['error'])
+            for action, fields in (('delivery', dict(lines=lines)), ('payment', dict(amount='1')), ('return', returned),
+                                   ('refund', dict(return_id=delivery, refund='1'))):
+                with self.subTest(action=action):
+                    self.assertIn('重新启用', self.post(cookie, action, **args, **fields, status=400)['error'])
+            status, _, report = self.request(f'/api/overview?from={day}&to={day}&store={store}', cookie=cookie)
+            self.assertEqual(status, 200, report)
+            self.assertEqual((report['due'], report['business_docs']), (14300, [delivery]))
+            self.assertIs(report['snapshot']['stores'][0]['archived'], True)
+            self.assertEqual(report['snapshot']['packs'][0]['price'], 1550)
+            self.post(cookie, 'pack_delete', id=pack)
+            self.post(cookie, 'store_archive', id=store, archived=False)
+            self.post(cookie, 'return', **args, **returned)
+            state = self.request('/api/state', cookie=cookie)[2]
+            self.assertEqual([d['amount'] for d in state['docs']], [1500, 500])
 
     def test_https_proxy_reads_and_posts_for_configured_site(self):
         auth.init_user(self.path, **self.creds)

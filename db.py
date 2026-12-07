@@ -54,6 +54,7 @@ _MIGRATIONS = (
         "CREATE INDEX idx_docs_posted_at ON docs(posted_at)",
         "CREATE INDEX idx_sessions_expires_at ON sessions(expires_at)",
     ),
+    ("ALTER TABLE stores ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1))",),
 )
 
 

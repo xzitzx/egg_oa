@@ -23,13 +23,18 @@ function heading(title, subtitle='') {
 function pair(label, value) {
   return '<div class="detail-row"><span>' + esc(label) + '</span><strong>' + esc(value) + '</strong></div>';
 }
-function options(items, selected, prompt) {
+function options(items, selected, prompt, label = i => i.name) {
   return '<option value="">' + esc(prompt) + '</option>' + items.map(i =>
-    '<option value="' + i.id + '"' + (String(i.id) === String(selected) ? ' selected' : '') + '>' + esc(i.name) + '</option>').join('');
+    '<option value="' + i.id + '"' + (String(i.id) === String(selected) ? ' selected' : '') + '>' + esc(label(i)) + '</option>').join('');
 }
-function storeOptions(id) { return options(state.stores, id, '请选择超市'); }
+function activeStores() { return state.stores.filter(s => !s.archived); }
+function storeOptions(id) { return options(activeStores(), id, '请选择超市'); }
 function packOptions(id) { return options(state.packs, id, '请选择包装'); }
-function storeName(id) { return state.stores.find(s => s.id === id)?.name || '全仓'; }
+function storeLabel(s) { return s.name + (s.archived ? '（已停用）' : ''); }
+function storeName(id) {
+  const store = state.stores.find(s => s.id === id);
+  return store ? storeLabel(store) : '全仓';
+}
 function notify(message) {
   const box = document.querySelector('#notice');
   box.textContent = message;
@@ -122,8 +127,11 @@ async function afterSave(dialog, onSuccess, result) {
 }
 async function refreshState() {
   const latest = await api('state');
-  if (!latest.supports_refunds) throw new Error('请在旧台账的终端按 Ctrl+C，重新双击「启动台账.command」，然后重新读取台账。');
+  if (!latest.supports_refunds || !latest.supports_delivery_prices) throw new Error('请在旧台账的终端按 Ctrl+C，重新双击「启动台账.command」，然后重新读取台账。');
   state = latest;
+  for (const filters of [overviewFilters, statementFilters, journalFilters]) {
+    if (filters.store && !state.stores.some(s => s.id === Number(filters.store))) delete filters.store;
+  }
   displayToday();
 }
 function displayToday() {
@@ -195,11 +203,11 @@ async function boot() {
   } catch (error) { if (version === sessionVersion) showError(error); }
 }
 
-function review(kind, payload, title, rows, onSuccess) {
+function review(kind, payload, title, rows, onSuccess, confirmLabel = '确认入账') {
   const box = document.querySelector('#confirm-content');
   box.innerHTML = '<h2>' + esc(title) + '</h2>' + rows.map(([k,v]) => pair(k,v)).join('') +
     '<p class="error" role="alert"></p><div class="actions"><button type="button" class="secondary" id="revise">返回修改</button>' +
-    '<button type="button" id="post">确认入账</button></div>';
+    '<button type="button" id="post">' + esc(confirmLabel) + '</button></div>';
   const post = box.querySelector('#post');
   const close = confirmBox.querySelector('.dialog-x');
   const revise = box.querySelector('#revise');
@@ -235,32 +243,49 @@ function table(headers, rows, empty) {
     '</tr></thead><tbody>' + rows.map(r => '<tr>' + r.map(c => '<td>' + c + '</td>').join('') + '</tr>').join('') + '</tbody></table></div>';
 }
 function renderCatalog() {
-  main.innerHTML = heading('基础资料','维护送货时使用的包装、售价和超市结算周期。') +
+  const button = (op,id,label) => `<button class="link" data-op="${op}" data-id="${id}">${label}</button>`;
+  main.innerHTML = heading('基础资料','维护包装默认售价、超市档案和结算周期。') +
     '<section class="panel"><div class="section-head"><h2>包装目录</h2><button id="add-pack">新增包装</button></div>' +
-    table(['包装名称','每包枚数','每包售价','操作'], state.packs.map(p => [esc(p.name),p.size+' 枚',money(p.price),
-      '<button class="link" data-pack="'+p.id+'">编辑包装</button>']), '还没有包装，请先录入一种常用规格。') + '</section>' +
+    table(['包装名称','每包枚数','默认包价','操作'], state.packs.map(p => [esc(p.name),p.size+' 枚',money(p.price),
+      button('pack',p.id,'编辑包装')+button('pack_delete',p.id,'删除')]), '还没有包装，请先录入一种常用规格。') + '</section>' +
     '<section class="panel"><div class="section-head"><h2>超市档案</h2><button id="add-store">新增超市</button></div>' +
-    table(['超市','现行结算周期','下期调整','操作'],state.stores.map(s => {
+    table(['超市','现行结算周期','下期调整','状态','操作'],state.stores.map(s => {
       const next=s.rules.find(r => r.effective > state.today);
+      const actions=button('store',s.id,'改名')+(s.archived ? button('store_archive',s.id,'重新启用') :
+        button('rule',s.id,'设置周期')+(s.can_delete ? button('store_delete',s.id,'删除') : button('store_archive',s.id,'停用')));
       return [esc(s.name),esc(ruleText(currentRule(s))),next?esc(next.effective+' 起 · '+ruleText(next)):'无',
-        '<button class="link" data-rule="'+s.id+'">设置周期</button>'];
+        s.archived?'已停用':'启用中',actions];
     }), '还没有超市，可先录入门店和结算周期。') + '</section>';
   main.querySelector('#add-pack').onclick = () => editCatalog('pack',null,renderCatalog);
   main.querySelector('#add-store').onclick = () => editCatalog('store',null,renderCatalog);
-  main.querySelectorAll('[data-pack]').forEach(b => b.onclick = () => editCatalog('pack', Number(b.dataset.pack),renderCatalog));
-  main.querySelectorAll('[data-rule]').forEach(b => b.onclick = () => editCatalog('rule', Number(b.dataset.rule),renderCatalog));
+  main.querySelectorAll('[data-op]').forEach(b => b.onclick = () => {
+    const op=b.dataset.op, id=Number(b.dataset.id);
+    if (['pack','store','rule'].includes(op)) return editCatalog(op,id,renderCatalog);
+    const isPack=op==='pack_delete';
+    const item=(isPack?state.packs:state.stores).find(x=>x.id===id);
+    const payload={id};
+    let message=isPack?'不影响历史送货单和按原单折算的退货。':'删除后将从超市档案与筛选列表中移除。';
+    if (op==='store_archive') {
+      payload.archived=!item.archived;
+      message=payload.archived?'停用后不能录入新单据，历史单据与余额仍可查询。':'重新启用后可继续录入业务单据。';
+    }
+    const label='确认'+b.textContent;
+    review(op,payload,label+(isPack?'包装':'超市'),[[isPack?'包装':'超市',item.name],['说明',message]],renderCatalog,label);
+  });
 }
 function editCatalog(kind, id, onSaved) {
   const pack = state.packs.find(p => p.id === id);
   const store = state.stores.find(s => s.id === id);
   const rule = kind === 'rule' ? store.rules.at(-1) : {type:'month',days:[31]};
-  const title = kind === 'pack' ? (id ? '编辑包装' : '新增包装') : kind === 'rule' ? '设置结算周期' : '新增超市';
+  const rename = kind === 'store' && id != null;
+  const title = kind === 'pack' ? (id ? '编辑包装' : '新增包装') : kind === 'rule' ? '设置结算周期' : rename ? '修改超市名称' : '新增超市';
   const text = (name,val='') => '<input name="'+name+'" required maxlength="128" value="'+esc(val)+'">';
   const panel = document.querySelector('#editor-content');
   panel.innerHTML = '<h2>'+title+'</h2><form id="catalog-form"><div class="stack">'+(kind === 'pack' ?
     field('包装名称', text('name',pack?.name)) +
     field('每包枚数','<input type="number" step="1" min="1" name="size" required value="'+(pack?.size || '')+'">') +
     field('每包售价（元）','<input type="number" step="0.01" min="0" name="price" required value="'+(pack?(pack.price/100).toFixed(2):'')+'">') :
+    rename ? field('超市名称',text('name',store.name)) :
     (kind === 'store' ? field('超市名称',text('name')) : pair('超市',store.name)) +
     field('结算方式','<select name="ruleType"><option value="month">按每月结算日</option><option value="interval">按间隔天数</option></select>') +
     '<div id="rule-inputs" class="stack"></div>') +
@@ -274,7 +299,7 @@ function editCatalog(kind, id, onSaved) {
       field('起始日','<input type="date" name="anchor" required value="'+esc(rule.anchor||state.today)+'">') +
       field('间隔天数','<input type="number" min="1" step="1" name="interval" required value="'+(rule.type==='interval'?rule.days:10)+'">');
   }
-  if (kind !== 'pack') {
+  if (form.elements.ruleType) {
     form.elements.ruleType.value = rule.type;
     ruleInputs();
     form.elements.ruleType.onchange = ruleInputs;
@@ -285,6 +310,7 @@ function editCatalog(kind, id, onSaved) {
     const values = Object.fromEntries(new FormData(form));
     let body;
     if (kind === 'pack') body = {name:values.name,size:values.size,price:values.price,...(id?{id}:{})};
+    else if (rename) body = {id,name:values.name};
     else {
       const selected = values.ruleType === 'month' ?
         {type:'month',days:values.days.trim().split(/[,，、\s]+/).map(Number)} :
@@ -297,7 +323,7 @@ function editCatalog(kind, id, onSaved) {
     try {
       const result = await submitOnce(kind,body);
       notify(result.recovered ? '已找到上次保存的资料，本次修改未另行保存。' : '资料已保存');
-      await afterSave(editor,onSaved,result.id);
+      await afterSave(editor,onSaved,result.recovered ? null : result.id);
     } catch(e) { form.querySelector('.error').textContent=e.message; }
     finally {
       controls.forEach(button => { button.disabled = false; });
@@ -314,7 +340,7 @@ function kpi(label, value, unit='', accent=false) {
 function dateInput(name, value) {
   return '<input required type="date" name="'+name+'" value="'+esc(value)+'">';
 }
-function filterStores(id) { return options(state.stores,id,'全部超市'); }
+function filterStores(id, prompt='全部超市') { return options(state.stores,id,prompt,storeLabel); }
 function documentLabel(d) { return d.kind==='return' && !d.detail.refund_basis?'退货销毁':kinds[d.kind]; }
 function docButton(doc) {
   return '<button type="button" class="link" data-doc="'+doc.id+'">'+esc(documentLabel(doc))+' #'+doc.id+'</button>';
@@ -375,7 +401,7 @@ function openDetails(id) {
         body+=pair('原送货明细','#'+original.id+' · '+line.name)+pair('该行累计销毁',total+' 枚')+
           pair('该行剩余可登记',(line.size*line.count-total)+' 枚');
       } else body+=pair('开账前来源',d.detail.source);
-      if (!d.detail.refund_basis && !supplement) {
+      if (!d.detail.refund_basis && !supplement && !state.stores.find(s=>s.id===d.store_id)?.archived) {
         body+='<form id="old-refund" class="segment"><h3>补录实际退款</h3><div class="fields">'+
           field('退款日期','<input type="date" name="date" min="'+esc(d.date)+'" max="'+esc(state.today)+'" required>')+
           entryNumber('refund','实际退款金额（元）')+'</div><p class="error" role="alert"></p><button>核对退款</button></form>';
@@ -430,7 +456,7 @@ async function renderOverview(version) {
     pair('期间实退',money(t.refunds))+pair('期间退货销毁',t.waste+' 枚')+'</section></div>'+
     '<section class="panel"><div class="section-head"><h2>分店经营</h2></div>'+
     table(['超市','截止日余额','销售额','出库成本','送货运费','退货退款','配送后利润','实收','销毁枚数'],
-      r.rows.map(row=>[esc(row.name),esc(balanceText(row.balance)),money(row.sales),money(row.cost),money(row.freight),
+      r.rows.map(row=>[esc(storeName(row.id)),esc(balanceText(row.balance)),money(row.sales),money(row.cost),money(row.freight),
         money(row.refunds),money(row.profit),money(row.payments),row.waste]),'未找到超市。')+'</section>'+
     '<section class="panel"><h2>指标来源</h2><details open><summary>期间经营单据</summary>'+docTable(r.business_docs)+'</details>'+
     '<details><summary>库存明细 · 截至入账日</summary>'+(r.has_opening?openingButton():'')+docTable(r.inventory_docs)+'</details>'+
@@ -439,9 +465,9 @@ async function renderOverview(version) {
 }
 
 async function renderStatement(version) {
-  const {store=state.stores[0]?.id||'',day=state.today}=statementFilters;
+  const {store=activeStores()[0]?.id ?? state.stores[0]?.id ?? '',day=state.today}=statementFilters;
   main.innerHTML=heading('门店对账','选择门店与期间内任意一天，核对送货、收款、退款和结转余额。')+
-    '<form class="panel toolbar">'+field('超市','<select name="store" required>'+storeOptions(store)+'</select>')+
+    '<form class="panel toolbar">'+field('超市','<select name="store" required>'+filterStores(store,'请选择超市')+'</select>')+
     field('查询日期',dateInput('day',day))+'<button>查询账期</button></form><div id="statement-result"></div>';
   const form=main.querySelector('form');
   form.onsubmit=e=>{e.preventDefault();statementFilters=Object.fromEntries(new FormData(form));renderPage();};

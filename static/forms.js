@@ -79,13 +79,15 @@ function entryButton(label, action) {
 }
 
 function entryBalanceFields() {
-    if (!state.stores.length) return '<p class="help">有期初欠款的超市，可在此新增并填写金额。</p>';
-    return state.stores.map(s => entryNumber('balance_' + s.id, s.name + '期初欠款（元）', { value: '0' })).join('');
+    const stores = activeStores();
+    if (!stores.length) return '<p class="help">有期初欠款的超市，可在此新增并填写金额。</p>';
+    return stores.map(s => entryNumber('balance_' + s.id, s.name + '期初欠款（元）', { value: '0' })).join('');
 }
 
-function entryPackRow(packId = '') {
+function entryPackRow(packId = '', price = '') {
     return `<div class="line-row">
         ${field('包装', '<select name="pack_id" required>' + packOptions(packId) + '</select>')}
+        ${entryNumber('price', '成交包价（元）', { value: price })}
         ${entryNumber('count', '包数（包）', { value: 1, min: 1, step: 1 })}
         ${entryButton('移除', 'remove-line')}
     </div>`;
@@ -97,7 +99,7 @@ function entryFormBody(page, dateField) {
             ${field('成本录入方式', '<select name="mode"><option value="total">按库存总成本</option><option value="average">按每枚平均成本</option></select>')}
             <div id="entry-cost">${entryNumber('cost', '期初库存总成本（元）')}</div></div>
             <section class="segment"><div class="section-head"><h2>各店期初欠款</h2>${entryButton('新增超市', 'add-store')}</div>
-            <div class="fields" id="entry-balances">${entryBalanceFields()}</div></section>`;
+            <div class="fields" id="entry-balances">${entryBalanceFields()}</div><div id="stale-balances" role="alert"></div></section>`;
     }
     if (page === 'purchase') {
         return `<div class="fields">${entryNumber('boxes', '采购箱数（箱）', { step: 1, min: 1 })}
@@ -106,6 +108,7 @@ function entryFormBody(page, dateField) {
     }
     if (page === 'delivery') {
         return `<section class="segment"><div class="section-head"><h2>送货明细</h2>${entryButton('新增包装', 'add-pack')}</div>
+            <p class="help">成交包价仅对本单生效，不影响基础资料中的默认售价。</p>
             <div id="entry-lines">${entryPackRow()}</div>${entryButton('添加包装行', 'add-line')}</section>
             <div class="fields">${entryNumber('freight', '整单送货运费（元）', { value: 0 })}</div>`;
     }
@@ -141,7 +144,8 @@ function renderEntry(page) {
         <div id="entry-preview"></div><p class="error" role="alert" id="entry-error"></p></section></div>`;
 
     if (page === 'return') {
-        const pending = state.docs.filter(d => d.kind === 'return' && !d.detail.refund_basis && !refundFor(d.id));
+        const activeIds = new Set(activeStores().map(s => s.id));
+        const pending = state.docs.filter(d => d.kind === 'return' && activeIds.has(d.store_id) && !d.detail.refund_basis && !refundFor(d.id));
         if (pending.length) {
             main.insertAdjacentHTML('beforeend', '<section class="panel"><h2>旧销毁单待补退款</h2>'+
                 '<p class="help">打开原单，填写实际退款日期和金额。</p>'+docTable(pending.map(d => d.id))+'</section>');
@@ -153,6 +157,7 @@ function renderEntry(page) {
     const preview = main.querySelector('#entry-preview');
     const errorBox = main.querySelector('#entry-error');
     let origins = [];
+    const staleBalances = new Map();
 
     function showSource() {
         const container = form.querySelector('#entry-source');
@@ -196,7 +201,9 @@ function renderEntry(page) {
             const cost = read('cost') || '0';
             const value = entryCents(cost, '期初成本', mode === 'average' ? qty : undefined);
             if (!qty && value) problem = '零枚期初库存须填写零成本';
-            const balances = state.stores.map(s => ({ store_id: s.id, amount: read('balance_' + s.id) || '0' }));
+            if (staleBalances.size) problem = '请先核对已停用或已删除超市的期初欠款。';
+            const stores = activeStores();
+            const balances = stores.map(s => ({ store_id: s.id, amount: read('balance_' + s.id) || '0' }));
             let due = 0;
             primary = ['期初库存', qty + ' 枚'];
             rows.push(primary, ['库存总成本', money(value)],
@@ -204,7 +211,7 @@ function renderEntry(page) {
             balances.forEach((b, i) => {
                 const cents = entryCents(b.amount, '期初欠款');
                 due = entryChecked(due + cents, '欠款合计');
-                rows.push([state.stores[i].name + '期初欠款', money(cents)]);
+                rows.push([stores[i].name + '期初欠款', money(cents)]);
             });
             rows.push(['期初欠款合计', money(due)]);
             Object.assign(payload, { qty, mode, cost, balances });
@@ -226,16 +233,20 @@ function renderEntry(page) {
             let sales = 0;
             const lines = [];
             for (const row of form.querySelectorAll('.line-row')) {
-                const pack = state.packs.find(p => p.id === Number(row.querySelector('[name="pack_id"]').value));
+                const packId = row.querySelector('[name="pack_id"]').value;
+                const pack = state.packs.find(p => p.id === Number(packId));
+                if (packId && !pack) throw new Error('所选包装已删除，请重新选择包装或移除该行。');
                 const raw = row.querySelector('[name="count"]').value;
                 if (!pack || !raw) continue;
                 const count = entryInteger(raw, '包数');
                 const eggs = entryChecked(count * pack.size, '送货枚数');
-                const amount = entryChecked(count * pack.price, '送货货款');
+                const price = row.querySelector('[name="price"]').value;
+                const unitPrice = entryCents(price, '成交包价');
+                const amount = entryChecked(count * unitPrice, '送货货款');
                 qty = entryChecked(qty + eggs, '送货枚数');
                 sales = entryChecked(sales + amount, '送货总额');
-                rows.push([pack.name, `${count} 包 × ${pack.size} 枚，${money(pack.price)}/包，小计 ${money(amount)}`]);
-                lines.push({ pack_id: pack.id, count, expected_size: pack.size, expected_price: pack.price });
+                rows.push([pack.name, `${count} 包 × ${pack.size} 枚，${money(unitPrice)}/包，小计 ${money(amount)}`]);
+                lines.push({ pack_id: pack.id, count, price, expected_size: pack.size });
             }
             const stock = entryStock();
             const freight = read('freight') || '0';
@@ -323,19 +334,33 @@ function renderEntry(page) {
             if (!form.isConnected) return;
             const added = state[collection].find(item => item.id === savedId);
             if (page === 'opening') {
-                const values = new Map(Array.from(form.querySelectorAll('[name^="balance_"]'), input => [input.name, input.value]));
+                for (const input of form.querySelectorAll('[name^="balance_"]')) {
+                    staleBalances.set(input.name, {label:input.labels[0].textContent, value:input.value});
+                }
                 form.querySelector('#entry-balances').innerHTML = entryBalanceFields();
-                for (const [name, value] of values) form.elements.namedItem(name).value = value;
-                if (added) form.elements.namedItem('balance_' + added.id).focus();
+                for (const [name, draft] of staleBalances) {
+                    const input = form.elements.namedItem(name);
+                    if (input) input.value = draft.value;
+                    if (input || !Number(draft.value)) staleBalances.delete(name);
+                }
+                form.querySelector('#stale-balances').innerHTML = staleBalances.size ?
+                    '<p>以下超市已停用或删除。若仍有欠款，请先恢复超市再开账。</p>' +
+                    Array.from(staleBalances.values(), draft => pair(draft.label, draft.value + ' 元')).join('') +
+                    entryButton('确认不计入上述欠款', 'discard-balances') : '';
+                if (added) form.elements.namedItem('balance_' + added.id)?.focus();
             } else if (kind === 'store') {
                 const select = form.elements.namedItem('store_id');
-                select.innerHTML = storeOptions(added?.id ?? select.value);
+                select.innerHTML = storeOptions(added?.id);
                 if (page === 'return') showSource();
             } else {
                 const selects = Array.from(form.querySelectorAll('[name="pack_id"]'));
                 const target = selects.find(select => !select.value);
                 for (const select of selects) select.innerHTML = packOptions(select === target ? added?.id : Number(select.value));
-                if (!target && added) form.querySelector('#entry-lines').insertAdjacentHTML('beforeend', entryPackRow(added.id));
+                if (added) {
+                    const price = (added.price / 100).toFixed(2);
+                    if (target) target.closest('.line-row').querySelector('[name="price"]').value = price;
+                    else form.querySelector('#entry-lines').insertAdjacentHTML('beforeend', entryPackRow(added.id, price));
+                }
             }
             update();
         });
@@ -346,7 +371,10 @@ function renderEntry(page) {
         const action = button.dataset.entryAction;
         if (action === 'add-store' || action === 'add-pack') return addCatalog(action === 'add-store' ? 'store' : 'pack');
         const lines = form.querySelector('#entry-lines');
-        if (action === 'add-line') {
+        if (action === 'discard-balances') {
+            staleBalances.clear();
+            form.querySelector('#stale-balances').replaceChildren();
+        } else if (action === 'add-line') {
             lines.insertAdjacentHTML('beforeend', entryPackRow());
             lines.lastElementChild.querySelector('select').focus();
         } else if (action === 'remove-line') {
@@ -359,6 +387,10 @@ function renderEntry(page) {
         if (!['source_mode', 'store_id', 'mode'].includes(event.target.name)) update();
     });
     form.addEventListener('change', event => {
+        if (event.target.name === 'pack_id') {
+            const pack = state.packs.find(p => p.id === Number(event.target.value));
+            event.target.closest('.line-row').querySelector('[name="price"]').value = pack ? (pack.price / 100).toFixed(2) : '';
+        }
         if (event.target.name === 'mode') {
             const average = read('mode') === 'average';
             form.querySelector('#entry-cost').innerHTML = entryNumber('cost', average ? '每枚平均成本（元）' : '期初库存总成本（元）',

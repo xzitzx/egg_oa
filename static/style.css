@@ -236,9 +236,9 @@ input[type="date"] { min-width: 0; }
 .actions { justify-content: flex-end; margin-top: 22px; }
 #entry-form > .actions { padding-top: 19px; border-top: 1px solid var(--hairline); }
 #entry-form { container-type: inline-size; }
-.line-row { display: grid; grid-template-columns: var(--control-width) 6rem max-content; align-items: end; gap: 10px; margin: 13px 0; }
-@container (max-width: 420px) {
-  .line-row { grid-template-columns: minmax(0, 6rem) minmax(0, 1fr); }
+.line-row { display: grid; grid-template-columns: var(--control-width) 7.5rem 5.5rem max-content; align-items: end; gap: 10px; margin: 13px 0; }
+@container (max-width: 600px) {
+  .line-row { grid-template-columns: minmax(0, 7.5rem) minmax(0, 5.5rem) max-content; }
   .line-row > .field:first-child { grid-column: 1 / -1; }
   .line-row button { justify-self: start; }
 }
@@ -280,7 +280,8 @@ button[data-entry-action^="add-"]::before, #add-pack::before, #add-store::before
 }
 button.link { padding: 4px 0; min-height: 30px; font-weight: 520; background: transparent; color: var(--blue); }
 button.link:hover { text-decoration: underline; text-underline-offset: 3px; }
-button[data-entry-action="remove-line"] { color: var(--danger); }
+button[data-entry-action="remove-line"], button.link[data-op$="_delete"] { color: var(--danger); }
+button[data-op] + button[data-op] { margin-inline-start: 12px; }
 .toolbar { align-items: end; gap: 12px; padding-block: 16px; }
 .toolbar .field { flex: 0 0 min(100%, var(--control-width)); }
 .toolbar button { min-height: var(--control-height); }

@@ -36,12 +36,15 @@ def snapshot(path):
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
         opening = db.execute("SELECT date, qty, value, balances, posted_at FROM opening").fetchone()
-        stores = [dict(row, rules=json.loads(row["rules"])) for row in
-                  db.execute("SELECT * FROM stores ORDER BY id")]
+        balances = json.loads(opening["balances"]) if opening else {}
         packs = [dict(row) for row in db.execute("SELECT * FROM packs ORDER BY id")]
         docs = [dict(row, detail=json.loads(row["detail"])) for row in
                 db.execute("SELECT * FROM docs ORDER BY id")]
-        return {"opening": dict(opening, balances=json.loads(opening["balances"])) if opening else None,
+        used_stores = {doc["store_id"] for doc in docs}
+        stores = [dict(row, rules=json.loads(row["rules"]), archived=bool(row["archived"]),
+                       can_delete=row["id"] not in used_stores and balances.get(str(row["id"]), 0) == 0)
+                  for row in db.execute("SELECT * FROM stores ORDER BY id")]
+        return {"opening": dict(opening, balances=balances) if opening else None,
                 "stores": stores, "packs": packs, "docs": docs}
 
 
@@ -83,11 +86,13 @@ def _date(value, today):
     return value
 
 
-def _store(db, value):
+def _store(db, value, *, require_active=False):
     store_id = _integer(value, "超市编号")
-    row = db.execute("SELECT id, rules FROM stores WHERE id=?", (store_id,)).fetchone()
+    row = db.execute("SELECT id, rules, archived FROM stores WHERE id=?", (store_id,)).fetchone()
     if not row:
         raise ValueError("超市不存在")
+    if require_active and row["archived"]:
+        raise ValueError("该超市已停用，如需补录单据请先重新启用")
     return row
 
 
@@ -97,13 +102,56 @@ def _list(value, label):
     return value
 
 
+def _delete_store(db, store_id):
+    key = str(store_id)
+    opening = db.execute("SELECT balances FROM opening").fetchone()
+    balances = json.loads(opening["balances"]) if opening else {}
+    if balances.get(key, 0) != 0 or db.execute("SELECT 1 FROM docs WHERE store_id=? LIMIT 1", (store_id,)).fetchone():
+        raise ValueError("该超市已有业务记录或期初欠款，不能删除，可改为停用")
+    if key in balances:
+        del balances[key]
+        db.execute("UPDATE opening SET balances=? WHERE id=1", (_encode(balances),))
+    db.execute("DELETE FROM stores WHERE id=?", (store_id,))
+
+
+def _next_catalog_id(db, kind):
+    table = {"pack": "packs", "store": "stores"}[kind]
+    highest = db.execute(f"SELECT COALESCE(MAX(id), 0) FROM {table}").fetchone()[0]
+    # 删除回执与目录写入在同一写事务内持久化，防止旧表单指向新资料。
+    prefix = f'["{kind}_delete",'
+    receipts = db.execute("SELECT result FROM requests WHERE substr(payload, 1, ?) = ?", (len(prefix), prefix))
+    for row in receipts:
+        highest = max(highest, json.loads(row["result"])["id"])
+    return _integer(highest + 1, "资料编号")
+
+
 def _catalog(db, kind, data, today):
+    if kind == "pack_delete":
+        pack_id = _integer(data.get("id"), "包装编号")
+        if not db.execute("DELETE FROM packs WHERE id=?", (pack_id,)).rowcount:
+            raise ValueError("包装不存在")
+        return pack_id
+
+    if kind in ("store_delete", "store_archive") or (kind == "store" and data.get("id") is not None):
+        store_id = _store(db, data.get("id"))["id"]
+        if kind == "store_delete":
+            _delete_store(db, store_id)
+        elif kind == "store_archive":
+            if type(data.get("archived")) is not bool:
+                raise ValueError("停用状态须为布尔值")
+            db.execute("UPDATE stores SET archived=? WHERE id=?", (int(data["archived"]), store_id))
+        else:
+            name = _text(data.get("name"), "超市名称")
+            db.execute("UPDATE stores SET name=? WHERE id=?", (name, store_id))
+        return store_id
+
     if kind == "pack":
         name = _text(data.get("name"), "包装名称")
         size = _integer(data.get("size"), "每包枚数")
         price = _cost(data.get("price"), "每包售价")
         if data.get("id") is None:
-            return db.execute("INSERT INTO packs (name,size,price) VALUES (?,?,?)", (name, size, price)).lastrowid
+            return db.execute("INSERT INTO packs (id,name,size,price) VALUES (?,?,?,?)",
+                              (_next_catalog_id(db, kind), name, size, price)).lastrowid
         pack_id = _integer(data["id"], "包装编号")
         cur = db.execute("UPDATE packs SET name=?,size=?,price=? WHERE id=?", (name, size, price, pack_id))
         if not cur.rowcount:
@@ -117,7 +165,8 @@ def _catalog(db, kind, data, today):
     if kind == "store":
         name = _text(data.get("name"), "超市名称")
         rules = _encode([dict(rule, effective=effective)])
-        return db.execute("INSERT INTO stores (name,rules) VALUES (?,?)", (name, rules)).lastrowid
+        return db.execute("INSERT INTO stores (id,name,rules) VALUES (?,?,?)",
+                          (_next_catalog_id(db, kind), name, rules)).lastrowid
 
     store = _store(db, data.get("store_id"))
     rules = json.loads(store["rules"])
@@ -144,10 +193,11 @@ def _open(db, data, day, posted):
         raise ValueError("零枚期初库存须填写零成本")
     balances = {}
     for line in _list(data.get("balances", []), "期初欠款"):
-        key = str(_store(db, line.get("store_id"))["id"])
+        amount = _cost(line.get("amount"), "期初欠款")
+        key = str(_store(db, line.get("store_id"), require_active=amount != 0)["id"])
         if key in balances:
             raise ValueError("同一超市只能录入一笔期初欠款")
-        balances[key] = _cost(line.get("amount"), "期初欠款")
+        balances[key] = amount
     db.execute("INSERT INTO opening (id,date,posted_at,qty,value,balances) VALUES (1,?,?,?,?,?)",
                (day, posted, qty, value, _encode(balances)))
     return 1
@@ -172,14 +222,20 @@ def _delivery(db, data, stock_qty, stock_value):
         pack = db.execute("SELECT * FROM packs WHERE id=?", (pack_id,)).fetchone()
         if not pack:
             raise ValueError("包装不存在")
-        for field in ("price", "size"):
+        if item.get("price") is None:
+            price = pack["price"]
+            preview_fields = ("price", "size")
+        else:
+            price = _cost(item["price"], "成交包价")
+            preview_fields = ("size",)
+        for field in preview_fields:
             key = "expected_" + field
             if key in item and _integer(item[key], "预览规格或售价", 0) != pack[field]:
                 raise ValueError("包装规格或售价已有修改，请重新核对送货单")
         qty += pack["size"] * count
-        amount += pack["price"] * count
+        amount += price * count
         lines.append({"pack_id": pack_id, "name": pack["name"], "size": pack["size"],
-                      "price": pack["price"], "count": count})
+                      "price": price, "count": count})
     if not lines:
         raise ValueError("至少选择一行送货包装")
     if qty > stock_qty:
@@ -239,7 +295,7 @@ def _document(db, kind, data, day, posted):
         raise ValueError("请先确认开账")
     if day < opening["date"]:
         raise ValueError("业务日期不能早于启用日")
-    store_id = None if kind == "purchase" else _store(db, data.get("store_id"))["id"]
+    store_id = None if kind == "purchase" else _store(db, data.get("store_id"), require_active=True)["id"]
     qty = value = amount = freight = 0
     detail = {}
     if kind in ("purchase", "delivery"):
@@ -297,7 +353,7 @@ def mutate(path, kind, data):
             return json.loads(previous["result"])
         posted = dt.datetime.now().astimezone().isoformat()
         today = posted[:10]
-        if kind in ("store", "pack", "rule"):
+        if kind in ("store", "store_delete", "store_archive", "pack", "pack_delete", "rule"):
             record_id = _catalog(db, kind, data, today)
         elif kind in ("opening", "purchase", "delivery", "payment", "return", "refund"):
             day = _date(data.get("date"), today)

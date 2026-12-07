@@ -42,8 +42,10 @@ def table_names(conn):
 
 
 def legacy_rows(conn):
-    return {name: conn.execute(f'SELECT * FROM {name} ORDER BY 1').fetchall()
-            for name in BUSINESS_TABLES}
+    rows = {name: conn.execute(f'SELECT * FROM {name} ORDER BY 1').fetchall()
+            for name in BUSINESS_TABLES if name != 'stores'}
+    rows['stores'] = conn.execute('SELECT id, name, rules FROM stores ORDER BY id').fetchall()
+    return rows
 
 
 class DatabaseTest(unittest.TestCase):
@@ -52,10 +54,10 @@ class DatabaseTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / 'test.sqlite3'
 
-    def test_empty_database_has_v2_schema_and_ordered_indexes(self):
+    def test_empty_database_has_v3_schema_and_ordered_indexes(self):
         ledger.initialize(self.path)
         with closing(sqlite3.connect(self.path)) as conn:
-            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 3)
             self.assertEqual(table_names(conn), set(BUSINESS_TABLES + AUTH_TABLES))
             for name, table, columns in (
                 ('idx_docs_kind_store_date', 'docs', ['kind', 'store_id', 'date']),
@@ -85,7 +87,50 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(result, {'id': 7})
         with closing(sqlite3.connect(self.path)) as conn:
             self.assertEqual(legacy_rows(conn), before)
-            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+            self.assertEqual(conn.execute('SELECT id, archived FROM stores').fetchall(), [(3, 0)])
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 3)
+
+    def make_v2(self):
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.executescript(LEGACY_SQL)
+            for statement in db._MIGRATIONS[1]:
+                conn.execute(statement)
+            conn.execute("INSERT INTO users VALUES (1,'admin',x'01',x'02')")
+            conn.execute("INSERT INTO sessions VALUES ('token',1234)")
+            conn.execute("INSERT INTO login_attempts VALUES ('127.0.0.1','admin',123)")
+            conn.execute('PRAGMA user_version = 2')
+            return legacy_rows(conn)
+
+    def test_v2_upgrade_preserves_business_auth_and_archived_on_restart(self):
+        before = self.make_v2()
+        ledger.initialize(self.path)
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone(), (3,))
+            self.assertEqual(legacy_rows(conn), before)
+            self.assertEqual(conn.execute('SELECT * FROM users').fetchall(), [(1, 'admin', b'\x01', b'\x02')])
+            self.assertEqual(conn.execute('SELECT * FROM sessions').fetchall(), [('token', 1234)])
+            self.assertEqual(conn.execute('SELECT * FROM login_attempts').fetchall(), [('127.0.0.1', 'admin', 123)])
+            self.assertEqual(conn.execute('SELECT archived FROM stores').fetchall(), [(0,)])
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute('UPDATE stores SET archived=2')
+            conn.execute('UPDATE stores SET archived=1')
+        ledger.initialize(self.path)
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute('SELECT archived FROM stores').fetchall(), [(1,)])
+
+    def test_v3_failure_rolls_back_column_and_version(self):
+        before = self.make_v2()
+        migrations = db._MIGRATIONS
+        with patch.object(db, '_MIGRATIONS', migrations[:2] + (migrations[2] + ('INVALID SQL',),)):
+            with self.assertRaises(sqlite3.OperationalError):
+                ledger.initialize(self.path)
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone(), (2,))
+            self.assertNotIn('archived', [row[1] for row in conn.execute('PRAGMA table_info(stores)')])
+            self.assertEqual(legacy_rows(conn), before)
+        ledger.initialize(self.path)
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute('SELECT archived FROM stores').fetchall(), [(0,)])
 
     def test_restart_preserves_auth_rows_and_does_not_rebuild_schema(self):
         ledger.initialize(self.path)
@@ -125,7 +170,7 @@ class DatabaseTest(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(initialize, range(8)))
         with closing(sqlite3.connect(self.path)) as conn:
-            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 3)
             self.assertEqual(table_names(conn), set(BUSINESS_TABLES + AUTH_TABLES))
 
     def test_failed_v2_rolls_back_only_that_step_and_can_resume(self):
@@ -140,21 +185,21 @@ class DatabaseTest(unittest.TestCase):
             conn.execute('DROP TABLE idx_sessions_expires_at')
         ledger.initialize(self.path)
         with closing(sqlite3.connect(self.path)) as conn:
-            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 3)
 
     def test_future_version_rejected_without_schema_changes(self):
         import db
 
         with closing(sqlite3.connect(self.path)) as conn:
             conn.execute('CREATE TABLE future_ledger (id INTEGER PRIMARY KEY)')
-            conn.execute('PRAGMA user_version = 3')
+            conn.execute('PRAGMA user_version = 4')
         for open_db in (ledger.initialize, db.connect):
             with self.subTest(entry=open_db.__name__):
                 with self.assertRaises(ValueError):
                     open_db(self.path)
                 with closing(sqlite3.connect(self.path)) as conn:
                     self.assertEqual(conn.execute('PRAGMA journal_mode').fetchone()[0], 'delete')
-                    self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 3)
+                    self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 4)
                     self.assertEqual(table_names(conn), {'future_ledger'})
 
 
